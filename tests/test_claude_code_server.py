@@ -86,6 +86,28 @@ class ClaudeCodeServerUnitTests(unittest.TestCase):
         self.assertIn("--safe-mode", argv)
         self.assertIn("--debug-file", argv)
 
+    def test_build_claude_argv_isolates_account_mcp_by_default(self):
+        # Regression: account claude.ai connectors injected ~250K tokens of tool
+        # schemas into every request and 503'd a 5-token probe (prompt too long).
+        with temporary_env(CLAUDE_CODE_CLI_BIN="/tmp/fake-claude", CLAUDE_CODE_CLI_MCP=""):
+            text_argv = server.build_claude_argv("haiku", engine=False)
+            eng_argv = server.build_claude_argv("sonnet", engine=True)
+            stream_argv = server.build_claude_argv("haiku", engine=False, stream=True)
+        for argv in (text_argv, eng_argv, stream_argv):
+            self.assertIn("--strict-mcp-config", argv)
+            self.assertEqual(argv[argv.index("--mcp-config") + 1], server.EMPTY_MCP_CONFIG)
+
+    def test_build_claude_argv_mcp_knob_inherits_or_pins_config(self):
+        with temporary_env(CLAUDE_CODE_CLI_BIN="/tmp/fake-claude", CLAUDE_CODE_CLI_MCP="account"):
+            argv = server.build_claude_argv("haiku", engine=False)
+        self.assertNotIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+
+        with temporary_env(CLAUDE_CODE_CLI_BIN="/tmp/fake-claude", CLAUDE_CODE_CLI_MCP="/tmp/mcp.json"):
+            argv = server.build_claude_argv("haiku", engine=False)
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], "/tmp/mcp.json")
+
     def test_build_claude_argv_engine_mode_uses_allowed_tools_and_cwd_knobs(self):
         with temporary_env(
             CLAUDE_CODE_CLI_BIN="/tmp/fake-claude",
@@ -134,7 +156,7 @@ print(json.dumps({
                 outcome = server.run_claude("hello world", "haiku", engine=False)
 
         self.assertEqual(outcome["text"], "fake response to world")
-        self.assertEqual(outcome["usage"], {"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17})
+        self.assertEqual(outcome["usage"], {"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17, "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 5}, "usage_available": True, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 5})
         self.assertEqual(outcome["error"], "")
 
     def test_run_claude_surfaces_nonzero_exit_without_crashing(self):
@@ -150,6 +172,72 @@ sys.exit(42)
         self.assertIn("claude exited 42", outcome["error"])
         self.assertIn("boom from fake claude", outcome["text"])
         self.assertEqual(outcome["usage"], server._zero_usage())
+
+    def test_fable_streams_are_buffered_until_model_provenance_is_known(self):
+        self.assertTrue(server._requires_provenance_buffer("fable"))
+        self.assertTrue(server._requires_provenance_buffer("claude-fable-5"))
+        self.assertFalse(server._requires_provenance_buffer("claude-sonnet-4-6"))
+
+    def test_run_claude_retries_one_transient_fable_model_substitution(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            counter = root / "count"
+            fake = make_fake_claude(root, f"""#!/usr/bin/env python3
+import json, pathlib, sys
+counter = pathlib.Path({str(counter)!r})
+count = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(count))
+sys.stdin.read()
+served = "claude-haiku-4-5-20251001" if count == 1 else "claude-fable-5"
+print(json.dumps({{
+    "result": "ok",
+    "usage": {{}},
+    "modelUsage": {{served: {{"canonicalModel": served}}}},
+}}))
+""")
+            with temporary_env(
+                CLAUDE_CODE_CLI_BIN=str(fake),
+                CLAUDE_CODE_CLI_TIMEOUT="5",
+                CLAUDE_CODE_CLI_FABLE_PROVENANCE_RETRIES="1",
+                CLAUDE_CODE_CLI_STRICT_MODEL="1",
+            ):
+                outcome = server.run_claude("hello", "fable", engine=False)
+                attempts = counter.read_text()
+
+        self.assertEqual(attempts, "2")
+        self.assertEqual(outcome["text"], "ok")
+        self.assertEqual(outcome["model"], "claude-fable-5")
+        self.assertEqual(outcome["error"], "")
+
+    def test_run_claude_stops_after_bounded_fable_provenance_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            counter = root / "count"
+            fake = make_fake_claude(root, f"""#!/usr/bin/env python3
+import json, pathlib, sys
+counter = pathlib.Path({str(counter)!r})
+count = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(count))
+sys.stdin.read()
+served = "claude-haiku-4-5-20251001"
+print(json.dumps({{
+    "result": "wrong model",
+    "usage": {{}},
+    "modelUsage": {{served: {{"canonicalModel": served}}}},
+}}))
+""")
+            with temporary_env(
+                CLAUDE_CODE_CLI_BIN=str(fake),
+                CLAUDE_CODE_CLI_TIMEOUT="5",
+                CLAUDE_CODE_CLI_FABLE_PROVENANCE_RETRIES="1",
+                CLAUDE_CODE_CLI_STRICT_MODEL="1",
+            ):
+                outcome = server.run_claude("hello", "fable", engine=False)
+                attempts = counter.read_text()
+
+        self.assertEqual(attempts, "2")
+        self.assertEqual(outcome["model"], "claude-haiku-4-5-20251001")
+        self.assertIn("model not found:", outcome["error"])
 
     def test_http_chat_completion_and_stream_work_with_fake_cli(self):
         with tempfile.TemporaryDirectory() as td:
@@ -235,6 +323,41 @@ print(json.dumps({"result": "hello from fake http", "usage": {"input_tokens": 1,
             httpd.server_close()
             thread.join(timeout=5)
 
+    def test_handler_requires_configured_bearer(self):
+        with temporary_env(CLAUDE_CODE_CLI_API_KEY="local-test-bearer"):
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                payload = json.dumps({"model": "haiku", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+                for headers in (
+                    {"Content-Type": "application/json"},
+                    {"Content-Type": "application/json", "Authorization": "Bearer wrong"},
+                ):
+                    req = request.Request(base + "/v1/chat/completions", data=payload, headers=headers, method="POST")
+                    with self.assertRaises(error.HTTPError) as cm:
+                        request.urlopen(req, timeout=5)
+                    self.assertEqual(cm.exception.code, 401)
+                    cm.exception.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+
+class ModelListingTests(unittest.TestCase):
+    """GET /v1/models is what Hermes validates `/model` against."""
+
+    def test_advertised_ids_are_canonical_and_cover_exact_fable_id(self):
+        # Every advertised id must be one the CLI truly resolves (no phantom
+        # spelling that normalize_model rewrites) and map to a known family.
+        for model_id in server.ADVERTISED_MODELS:
+            self.assertEqual(server.normalize_model(model_id), model_id)
+            self.assertTrue(server._model_family(model_id), model_id)
+        # The exact Fable id Hermes configures must validate against the listing.
+        self.assertIn(server.normalize_model("claude-fable-5-1"), server.ADVERTISED_MODELS)
+
 
 class NativeToolCallTests(unittest.TestCase):
     """Hermes-native tool-call emulation: the shim emits OpenAI tool_calls."""
@@ -267,16 +390,8 @@ class NativeToolCallTests(unittest.TestCase):
 
     def test_native_tool_call_response_shape_from_fake_cli_json(self):
         with tempfile.TemporaryDirectory() as td:
-            fake = make_fake_claude(pathlib.Path(td), """#!/usr/bin/env python3
-import json, sys
-prompt = sys.stdin.read()
-assert "Available Hermes-native tools" in prompt
-assert "skill_view" in prompt
-print(json.dumps({
-    "result": json.dumps({"tool_calls": [{"name": "skill_view", "arguments": {"name": "hermes-agent"}}]}),
-    "usage": {"input_tokens": 4, "output_tokens": 5},
-}))
-""")
+            from tests.mcp_fake import make
+            fake = make(pathlib.Path(td), 'hermes-agent', {'input_tokens': 4, 'output_tokens': 5})
             with temporary_env(CLAUDE_CODE_CLI_BIN=str(fake), CLAUDE_CODE_CLI_TIMEOUT="5"):
                 httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
                 thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -307,7 +422,7 @@ print(json.dumps({
             fake = make_fake_claude(pathlib.Path(td), """#!/usr/bin/env python3
 import json, sys
 sys.stdin.read()
-print(json.dumps({"result": "I can answer without a tool.", "usage": {"input_tokens": 1, "output_tokens": 2}}))
+print(json.dumps({"modelUsage": {"claude-haiku-4-5": {}}, "result": "I can answer without a tool.", "usage": {"input_tokens": 1, "output_tokens": 2}}))
 """)
             with temporary_env(CLAUDE_CODE_CLI_BIN=str(fake), CLAUDE_CODE_CLI_TIMEOUT="5"):
                 httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -328,14 +443,8 @@ print(json.dumps({"result": "I can answer without a tool.", "usage": {"input_tok
 
     def test_native_tool_call_stream_request_is_buffered_tool_call_response(self):
         with tempfile.TemporaryDirectory() as td:
-            fake = make_fake_claude(pathlib.Path(td), """#!/usr/bin/env python3
-import json, sys
-sys.stdin.read()
-print(json.dumps({
-    "result": json.dumps({"tool_calls": [{"name": "skill_view", "arguments": {"name": "debugging-workflows"}}]}),
-    "usage": {"input_tokens": 3, "output_tokens": 4},
-}))
-""")
+            from tests.mcp_fake import make
+            fake = make(pathlib.Path(td), 'debugging-workflows', {'input_tokens': 3, 'output_tokens': 4})
             with temporary_env(CLAUDE_CODE_CLI_BIN=str(fake), CLAUDE_CODE_CLI_TIMEOUT="5"):
                 httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
                 thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -776,7 +885,7 @@ emit({"type": "result", "result": "hello", "usage": {"input_tokens": 4, "output_
         self.assertEqual(len(finals), 1)
         final = finals[0]
         self.assertEqual(final["text"], "hello")
-        self.assertEqual(final["usage"], {"prompt_tokens": 4, "completion_tokens": 5, "total_tokens": 9})
+        self.assertEqual(final["usage"], {"prompt_tokens": 4, "completion_tokens": 5, "total_tokens": 9, "prompt_tokens_details": {}, "usage_available": True})
 
     def test_stream_claude_bare_json_result_falls_back_to_single_delta(self):
         with tempfile.TemporaryDirectory() as td:
@@ -836,9 +945,12 @@ emit({"type": "result", "result": "onetwo", "usage": {"input_tokens": 1, "output
                     httpd.shutdown()
                     httpd.server_close()
                     thread.join(timeout=5)
-        self.assertIn('"content": "one"', body)
-        self.assertIn('"content": "two"', body)
-        self.assertIn('"usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}', body)
+        chunks = [json.loads(line[6:]) for line in lines
+                  if line.startswith('data: {')]
+        text = ''.join(chunk['choices'][0]['delta'].get('content', '')
+                       for chunk in chunks if chunk.get('choices'))
+        self.assertEqual(text, 'onetwo')
+        self.assertIn('"usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "prompt_tokens_details": {}, "usage_available": true}', body)
         self.assertIn("data: [DONE]", body)
 
 
