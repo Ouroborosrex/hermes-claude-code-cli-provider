@@ -491,6 +491,7 @@ def extract_native_tool_calls(text: str, tools: list[dict]) -> list[dict]:
 # interactive permission prompt (it can't prompt in print mode). Override with
 # CLAUDE_CODE_CLI_ENGINE_TOOLS.
 DEFAULT_ENGINE_TOOLS = "Read,Write,Edit,Bash,Glob,Grep,WebFetch,WebSearch,TodoWrite"
+DEFAULT_DISALLOWED_TOOLS = "Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,Task,WebFetch,WebSearch,TodoWrite,SlashCommand"
 
 
 def _coerce_tool_list(value) -> str:
@@ -646,11 +647,22 @@ def build_claude_argv(model: str, engine: bool, overrides: dict | None = None,
     else:
         # Disable the CLI's own tool loop so it behaves as a pure text model
         # (Hermes auxiliary tasks: title-gen, compression, etc.).
-        argv += ["--tools", _env("CLAUDE_CODE_CLI_TOOLS", "")]
+        # NOTE: `--tools ""` makes Claude Code build a ~150K-token prompt (the
+        # model sees a giant no-tools fallback prompt), which made every Hermes
+        # session fed through this shim look over the compaction threshold.
+        # `--disallowedTools` blocks the same tools while keeping the prompt
+        # near its normal ~30K floor.
+        tools_val = _env("CLAUDE_CODE_CLI_TOOLS", "")
+        if tools_val.strip():
+            argv += ["--tools", tools_val]
         disallowed = str(
             overrides.get("disallowed_tools")
             or _env("CLAUDE_CODE_CLI_DISALLOWED_TOOLS", "")
         ).strip()
+        if not tools_val.strip():
+            names = [n for n in DEFAULT_DISALLOWED_TOOLS.split(",") if n]
+            names += [n.strip() for n in disallowed.split(",") if n.strip() and n.strip() not in names]
+            disallowed = ",".join(names)
         if disallowed:
             argv += ["--disallowedTools", disallowed]
         max_turns = str(
