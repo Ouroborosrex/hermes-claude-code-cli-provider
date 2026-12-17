@@ -80,11 +80,27 @@ class ClaudeCodeServerUnitTests(unittest.TestCase):
         self.assertIn("--no-session-persistence", argv)
         self.assertIn("--effort", argv)
         self.assertIn("medium", argv)
-        self.assertIn("--tools", argv)
-        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertNotIn("--tools", argv)
+        self.assertIn("--disallowedTools", argv)
+        disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+        for name in ("Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"):
+            self.assertIn(name, disallowed)
         self.assertEqual(argv[argv.index("--max-turns") + 1], "3")
         self.assertIn("--safe-mode", argv)
         self.assertIn("--debug-file", argv)
+
+    def test_build_claude_argv_text_mode_explicit_tools_keeps_tools_flag(self):
+        with temporary_env(
+            CLAUDE_CODE_CLI_BIN="/tmp/fake-claude",
+            CLAUDE_CODE_CLI_TOOLS="Read,Grep",
+            CLAUDE_CODE_CLI_DISALLOWED_TOOLS="Bash",
+        ):
+            argv = server.build_claude_argv("haiku", engine=False)
+
+        self.assertIn("--tools", argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep")
+        self.assertIn("--disallowedTools", argv)
+        self.assertEqual(argv[argv.index("--disallowedTools") + 1], "Bash")
 
     def test_build_claude_argv_engine_mode_uses_allowed_tools_and_cwd_knobs(self):
         with temporary_env(
